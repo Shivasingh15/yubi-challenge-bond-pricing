@@ -1,7 +1,6 @@
 package com.yubi.pricing.core.engine;
 
 import com.yubi.pricing.core.convention.CouponFrequency;
-import com.yubi.pricing.core.convention.DayCountConvention;
 import com.yubi.pricing.core.model.BondTermSheet;
 import com.yubi.pricing.core.model.CashFlow;
 import com.yubi.pricing.core.model.MarketDataSnapshot;
@@ -13,7 +12,6 @@ import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
 import java.time.LocalDate;
-import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
 
@@ -30,6 +28,7 @@ public final class BondPricingEngine {
     private static final int PRICE_SCALE = 6;
     private static final int METRIC_SCALE = 8;
     private static final double SOLVER_TOLERANCE = 1e-11;
+    private static final double CONVERGENCE_RESIDUAL_TOL = 1e-7;
     private static final int MAX_NEWTON_ITERATIONS = 30;
     private static final int MAX_BRENT_ITERATIONS = 100;
 
@@ -54,18 +53,19 @@ public final class BondPricingEngine {
             throw new IllegalStateException("No future cash flows remain after settlementDate " + settlement);
         }
 
-        AccruedState accruedState = computeAccruedInterest(termSheet, activeFlows.getFirst(), settlement);
+        AccruedState accruedState = computeAccruedInterest(termSheet, fullSchedule, activeFlows, settlement);
         BigDecimal accruedInterest = accruedState.accruedInterest();
-        boolean firstCouponExcluded = accruedState.exDividend();
+        int excludedCouponPeriodIndex = accruedState.excludedCouponPeriodIndex();
 
         int freq = termSheet.frequency() == CouponFrequency.ZERO ? 1 : termSheet.frequency().paymentsPerYear();
-        ValuationVectors vectors = buildValuationVectors(termSheet, activeFlows, settlement, freq, firstCouponExcluded);
+        ValuationVectors vectors = buildValuationVectors(
+                termSheet, fullSchedule, activeFlows, settlement, excludedCouponPeriodIndex);
 
         if (marketData.yieldCurve() != null) {
             YieldCurve curve = marketData.yieldCurve();
             double spreadDecimal = marketData.creditSpreadBps().doubleValue() / 10_000.0;
 
-            if (curve.isFlat()) {
+            if (curve.isFlat() && !curve.continuousCompounding()) {
                 double ytm = curve.rateAt(1.0) + spreadDecimal;
                 return buildResultFromYield(
                         termSheet, fullSchedule, vectors, accruedInterest, ytm, freq, "DIRECT_YIELD", 0);
@@ -73,9 +73,10 @@ public final class BondPricingEngine {
 
             double curveDirty = priceOnCurve(vectors, curve, spreadDecimal, freq);
             SolveOutcome solved = solveYield(vectors, curveDirty, freq, termSheet.couponRate().doubleValue());
+            String methodPrefix = curve.continuousCompounding() ? "CURVE_CONT+" : "CURVE+";
             return buildResultFromComputedDirty(
                     termSheet, fullSchedule, vectors, accruedInterest, curveDirty,
-                    solved.yield(), freq, "CURVE+" + solved.method(), solved.iterations());
+                    solved.yield(), freq, methodPrefix + solved.method(), solved.iterations());
         }
 
         BigDecimal targetDirty = marketData.quotedDirtyPrice() != null
@@ -139,76 +140,111 @@ public final class BondPricingEngine {
         );
     }
 
-    private AccruedState computeAccruedInterest(BondTermSheet termSheet, CashFlow currentCf, LocalDate settlement) {
+    private AccruedState computeAccruedInterest(
+            BondTermSheet termSheet,
+            List<CashFlow> fullSchedule,
+            List<CashFlow> activeFlows,
+            LocalDate settlement
+    ) {
         if (termSheet.frequency() == CouponFrequency.ZERO) {
-            return new AccruedState(BigDecimal.ZERO, false);
+            return new AccruedState(BigDecimal.ZERO, -1);
         }
 
-        LocalDate periodStart = currentCf.unadjustedStart();
-        LocalDate periodEnd = currentCf.unadjustedEnd();
-        if (!settlement.isAfter(periodStart)) {
-            return new AccruedState(BigDecimal.ZERO, false);
+        CashFlow enclosingCoupon = activeFlows.stream()
+                .filter(cf -> cf.couponRate().compareTo(BigDecimal.ZERO) > 0 || cf.couponAmount().compareTo(BigDecimal.ZERO) > 0)
+                .findFirst()
+                .orElse(null);
+        if (enclosingCoupon == null) {
+            return new AccruedState(BigDecimal.ZERO, -1);
+        }
+
+        // Locate all sub-flows in fullSchedule belonging to this coupon cycle
+        int couponIdx = enclosingCoupon.periodIndex();
+        int cycleStartPos = 0;
+        for (int i = couponIdx - 2; i >= 0; i--) {
+            CashFlow prior = fullSchedule.get(i);
+            if (prior.couponRate().compareTo(BigDecimal.ZERO) > 0 || prior.couponAmount().compareTo(BigDecimal.ZERO) > 0) {
+                cycleStartPos = i + 1;
+                break;
+            }
+        }
+        LocalDate cycleStart = fullSchedule.get(cycleStartPos).unadjustedStart();
+        LocalDate cycleEnd = enclosingCoupon.unadjustedEnd();
+
+        if (!settlement.isAfter(cycleStart)) {
+            return new AccruedState(BigDecimal.ZERO, -1);
         }
 
         int freq = termSheet.frequency().paymentsPerYear();
         int months = termSheet.frequency().monthsPerPeriod();
-        boolean isFirstStub = currentCf.stubPeriod() && currentCf.periodIndex() == 1;
-        LocalDate refStart = isFirstStub ? periodEnd.minusMonths(months) : periodStart;
-        LocalDate refEnd = (currentCf.stubPeriod() && !isFirstStub) ? periodStart.plusMonths(months) : periodEnd;
+        boolean isFirst = (cycleStartPos == 0);
+        boolean isLast = (couponIdx == fullSchedule.size());
+        boolean isStub = enclosingCoupon.stubPeriod();
+        LocalDate accrualAsOf = settlement.isAfter(cycleEnd) ? cycleEnd : settlement;
 
         boolean exDividend = termSheet.exDividendDays() > 0
-                && !settlement.isBefore(currentCf.paymentDate().minusDays(termSheet.exDividendDays()));
+                && !settlement.isBefore(enclosingCoupon.paymentDate().minusDays(termSheet.exDividendDays()));
 
-        DayCountConvention dc = termSheet.dayCount();
-        BigDecimal beginningNotional = currentCf.remainingNotionalAfter().add(currentCf.principalAmount(), MC);
-        LocalDate accrualAsOf = settlement.isAfter(periodEnd) ? periodEnd : settlement;
+        BigDecimal couponRate = enclosingCoupon.couponRate();
 
         if (exDividend) {
-            BigDecimal remainingYf = dc.yearFraction(accrualAsOf, periodEnd, refStart, refEnd, freq);
-            BigDecimal negAccrued = beginningNotional
-                    .multiply(currentCf.couponRate(), MC)
-                    .multiply(remainingYf, MC)
-                    .negate();
-            return new AccruedState(negAccrued, true);
+            BigDecimal remainingAccrual = BigDecimal.ZERO;
+            for (int i = cycleStartPos; i < couponIdx; i++) {
+                CashFlow sub = fullSchedule.get(i);
+                if (!sub.unadjustedEnd().isAfter(accrualAsOf)) {
+                    continue;
+                }
+                LocalDate subStart = accrualAsOf.isAfter(sub.unadjustedStart()) ? accrualAsOf : sub.unadjustedStart();
+                LocalDate subEnd = sub.unadjustedEnd();
+                BigDecimal subYf = CashFlowScheduleGenerator.computeSubPeriodYearFraction(
+                        termSheet.dayCount(), subStart, subEnd, cycleStart, cycleEnd,
+                        months, freq, isFirst, isLast, isStub);
+                BigDecimal notional = sub.remainingNotionalAfter().add(sub.principalAmount(), MC);
+                remainingAccrual = remainingAccrual.add(notional.multiply(couponRate, MC).multiply(subYf, MC), MC);
+            }
+            return new AccruedState(remainingAccrual.negate(), enclosingCoupon.periodIndex());
         }
 
-        BigDecimal accruedYf = dc.yearFraction(periodStart, accrualAsOf, refStart, refEnd, freq);
-        BigDecimal accrued = beginningNotional
-                .multiply(currentCf.couponRate(), MC)
-                .multiply(accruedYf, MC);
-        return new AccruedState(accrued, false);
+        BigDecimal accrued = BigDecimal.ZERO;
+        for (int i = cycleStartPos; i < couponIdx; i++) {
+            CashFlow sub = fullSchedule.get(i);
+            if (!accrualAsOf.isAfter(sub.unadjustedStart())) {
+                break;
+            }
+            LocalDate subEnd = accrualAsOf.isBefore(sub.unadjustedEnd()) ? accrualAsOf : sub.unadjustedEnd();
+            BigDecimal subYf = CashFlowScheduleGenerator.computeSubPeriodYearFraction(
+                    termSheet.dayCount(), sub.unadjustedStart(), subEnd, cycleStart, cycleEnd,
+                    months, freq, isFirst, isLast, isStub);
+            BigDecimal notional = sub.remainingNotionalAfter().add(sub.principalAmount(), MC);
+            accrued = accrued.add(notional.multiply(couponRate, MC).multiply(subYf, MC), MC);
+        }
+        return new AccruedState(accrued, -1);
     }
 
     private ValuationVectors buildValuationVectors(
             BondTermSheet termSheet,
+            List<CashFlow> fullSchedule,
             List<CashFlow> activeFlows,
             LocalDate settlement,
-            int freq,
-            boolean firstCouponExcluded
+            int excludedCouponPeriodIndex
     ) {
         int n = activeFlows.size();
         double[] amounts = new double[n];
         double[] timesYears = new double[n];
         double[] curveTenors = new double[n];
 
+        int freq = termSheet.frequency() == CouponFrequency.ZERO ? 1 : termSheet.frequency().paymentsPerYear();
+        int months = termSheet.frequency().monthsPerPeriod();
+
         CashFlow first = activeFlows.getFirst();
-        double firstPeriodWeight;
-        if (termSheet.frequency() == CouponFrequency.ZERO) {
-            LocalDate zeroEnd = first.unadjustedEnd();
-            firstPeriodWeight = settlement.isBefore(zeroEnd)
-                    ? termSheet.dayCount().yearFraction(settlement, zeroEnd, termSheet.issueDate(), zeroEnd, 1).doubleValue()
-                    : 0.0;
-        } else {
-            long fullDays = Math.max(1L, ChronoUnit.DAYS.between(first.unadjustedStart(), first.unadjustedEnd()));
-            long remDays = Math.max(0L, ChronoUnit.DAYS.between(settlement, first.unadjustedEnd()));
-            double ratio = Math.min(1.0, (double) remDays / (double) fullDays);
-            double fullPeriodYears = first.yearFraction().doubleValue();
-            firstPeriodWeight = ratio * fullPeriodYears;
-        }
+        double firstPeriodWeight = computeRemainingSubPeriodYears(
+                termSheet, fullSchedule, first, settlement, months, freq);
 
         for (int i = 0; i < n; i++) {
             CashFlow cf = activeFlows.get(i);
-            BigDecimal cfAmt = (i == 0 && firstCouponExcluded) ? cf.principalAmount() : cf.totalAmount();
+            BigDecimal cfAmt = (cf.periodIndex() == excludedCouponPeriodIndex)
+                    ? cf.principalAmount()
+                    : cf.totalAmount();
             amounts[i] = cfAmt.doubleValue();
 
             if (i == 0) {
@@ -216,12 +252,67 @@ public final class BondPricingEngine {
             } else {
                 timesYears[i] = timesYears[i - 1] + cf.yearFraction().doubleValue();
             }
-
-            long daysToPay = Math.max(0L, ChronoUnit.DAYS.between(settlement, cf.paymentDate()));
-            curveTenors[i] = daysToPay / 365.0;
+            curveTenors[i] = timesYears[i];
         }
 
         return new ValuationVectors(amounts, timesYears, curveTenors);
+    }
+
+    private double computeRemainingSubPeriodYears(
+            BondTermSheet termSheet,
+            List<CashFlow> fullSchedule,
+            CashFlow firstActive,
+            LocalDate settlement,
+            int months,
+            int freq
+    ) {
+        if (termSheet.frequency() == CouponFrequency.ZERO) {
+            LocalDate zeroEnd = firstActive.unadjustedEnd();
+            if (!settlement.isBefore(zeroEnd)) {
+                return 0.0;
+            }
+            return CashFlowScheduleGenerator.computeSubPeriodYearFraction(
+                    termSheet.dayCount(), settlement, zeroEnd,
+                    termSheet.issueDate(), termSheet.maturityDate(),
+                    12, 1, true, false, true).doubleValue();
+        }
+
+        // Find enclosing coupon period bounds for consistent ICMA / 30-360 partial discounting
+        int idx = firstActive.periodIndex() - 1;
+        int cycleStartPos = idx;
+        while (cycleStartPos > 0) {
+            CashFlow prev = fullSchedule.get(cycleStartPos - 1);
+            if (prev.couponRate().compareTo(BigDecimal.ZERO) > 0 || prev.couponAmount().compareTo(BigDecimal.ZERO) > 0) {
+                break;
+            }
+            cycleStartPos--;
+        }
+        int cycleEndPos = idx;
+        while (cycleEndPos < fullSchedule.size() - 1) {
+            CashFlow cur = fullSchedule.get(cycleEndPos);
+            if (cur.couponRate().compareTo(BigDecimal.ZERO) > 0 || cur.couponAmount().compareTo(BigDecimal.ZERO) > 0) {
+                break;
+            }
+            cycleEndPos++;
+        }
+
+        LocalDate cycleStart = fullSchedule.get(cycleStartPos).unadjustedStart();
+        CashFlow cycleEndCf = fullSchedule.get(cycleEndPos);
+        LocalDate cycleEnd = cycleEndCf.unadjustedEnd();
+        boolean isFirst = (cycleStartPos == 0);
+        boolean isLast = (cycleEndPos == fullSchedule.size() - 1);
+        boolean isStub = cycleEndCf.stubPeriod();
+
+        LocalDate subEnd = firstActive.unadjustedEnd();
+        if (!settlement.isBefore(subEnd)) {
+            return 0.0;
+        }
+        LocalDate effectiveStart = settlement.isAfter(firstActive.unadjustedStart())
+                ? settlement
+                : firstActive.unadjustedStart();
+        return CashFlowScheduleGenerator.computeSubPeriodYearFraction(
+                termSheet.dayCount(), effectiveStart, subEnd,
+                cycleStart, cycleEnd, months, freq, isFirst, isLast, isStub).doubleValue();
     }
 
     private double presentValueAtYield(ValuationVectors vectors, double ytm, int freq) {
@@ -302,7 +393,10 @@ public final class BondPricingEngine {
                 break;
             }
             if (Math.abs(nextY - y) < SOLVER_TOLERANCE) {
-                return new SolveOutcome(nextY, "NEWTON_RAPHSON", iter);
+                double checkF = presentValueAtYield(vectors, nextY, freq) - targetDirty;
+                if (Math.abs(checkF) <= Math.max(1.0, targetDirty) * CONVERGENCE_RESIDUAL_TOL) {
+                    return new SolveOutcome(nextY, "NEWTON_RAPHSON", iter);
+                }
             }
             y = nextY;
         }
@@ -311,7 +405,7 @@ public final class BondPricingEngine {
     }
 
     /**
-     * Guaranteed bracketed Brent's method fallback when Newton-Raphson fails to converge.
+     * Bracketed Brent's method fallback with explicit post-loop residual verification.
      */
     private SolveOutcome solveWithBrent(ValuationVectors vectors, double targetDirty, int freq, double minYield) {
         double a = Math.max(minYield, -0.90);
@@ -351,7 +445,9 @@ public final class BondPricingEngine {
             double tol = 2.0 * 1e-14 * Math.abs(b) + SOLVER_TOLERANCE;
             double m = 0.5 * (c - b);
             if (Math.abs(m) <= tol || Math.abs(fb) < SOLVER_TOLERANCE) {
-                return new SolveOutcome(b, "NEWTON_THEN_BRENT", iter);
+                if (Math.abs(fb) <= Math.max(1.0, targetDirty) * CONVERGENCE_RESIDUAL_TOL) {
+                    return new SolveOutcome(b, "NEWTON_THEN_BRENT", iter);
+                }
             }
 
             if (Math.abs(e) >= tol && Math.abs(fa) > Math.abs(fb)) {
@@ -390,10 +486,15 @@ public final class BondPricingEngine {
             fb = presentValueAtYield(vectors, b, freq) - targetDirty;
         }
 
+        double maxAllowedResidual = Math.max(1.0, targetDirty) * CONVERGENCE_RESIDUAL_TOL;
+        if (!Double.isFinite(fb) || Math.abs(fb) > maxAllowedResidual) {
+            throw new IllegalStateException(
+                    "Brent solver did not converge within " + MAX_BRENT_ITERATIONS + " iterations; residual=" + fb);
+        }
         return new SolveOutcome(b, "NEWTON_THEN_BRENT", MAX_BRENT_ITERATIONS);
     }
 
-    private record AccruedState(BigDecimal accruedInterest, boolean exDividend) {
+    private record AccruedState(BigDecimal accruedInterest, int excludedCouponPeriodIndex) {
     }
 
     private record ValuationVectors(double[] amounts, double[] timesYears, double[] curveTenors) {

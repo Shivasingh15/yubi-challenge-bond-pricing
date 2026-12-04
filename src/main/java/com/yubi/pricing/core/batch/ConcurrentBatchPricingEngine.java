@@ -26,6 +26,9 @@ import java.util.concurrent.Future;
  */
 public final class ConcurrentBatchPricingEngine {
 
+    public static final int MAX_BATCH_SIZE = 1_000_000;
+    public static final int MAX_WORKER_THREADS = 64;
+
     private final BondPricingEngine pricingEngine;
 
     public ConcurrentBatchPricingEngine(BondPricingEngine pricingEngine) {
@@ -34,12 +37,19 @@ public final class ConcurrentBatchPricingEngine {
 
     public BatchPricingReport priceBatch(List<BatchPricingItem> items, int requestedThreads) {
         Objects.requireNonNull(items, "items must not be null");
+        if (requestedThreads <= 0) {
+            throw new IllegalArgumentException("requestedThreads must be positive: " + requestedThreads);
+        }
+        if (items.size() > MAX_BATCH_SIZE) {
+            throw new IllegalArgumentException("Batch size " + items.size() + " exceeds safe limit " + MAX_BATCH_SIZE);
+        }
         if (items.isEmpty()) {
             return new BatchPricingReport(List.of(), 0, 1, 0L, 0.0, 0.0, 0.0, 0.0, "empty");
         }
 
         int n = items.size();
-        int threads = Math.max(1, Math.min(requestedThreads, n));
+        int safeThreadCap = Math.min(MAX_WORKER_THREADS, Math.max(2, Runtime.getRuntime().availableProcessors() * 2));
+        int threads = Math.max(1, Math.min(Math.min(requestedThreads, safeThreadCap), n));
         PricingResult[] results = new PricingResult[n];
         long[] latenciesNanos = new long[n];
 
@@ -136,7 +146,10 @@ public final class ConcurrentBatchPricingEngine {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             for (PricingResult r : results) {
                 String line = r.instrumentId() + "|" + r.dirtyPrice() + "|" + r.cleanPrice()
-                        + "|" + r.accruedInterest() + "|" + r.yieldToMaturity() + "\n";
+                        + "|" + r.accruedInterest() + "|" + r.yieldToMaturity()
+                        + "|" + r.macaulayDuration() + "|" + r.modifiedDuration()
+                        + "|" + r.convexity() + "|" + r.dv01()
+                        + "|" + r.schedule().size() + "\n";
                 md.update(line.getBytes(StandardCharsets.UTF_8));
             }
             return HexFormat.of().formatHex(md.digest()).substring(0, 16);

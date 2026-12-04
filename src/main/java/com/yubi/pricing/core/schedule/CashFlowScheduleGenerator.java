@@ -16,8 +16,8 @@ import java.util.List;
 
 /**
  * Generates deterministic, convention-accurate cash-flow schedules from a {@link BondTermSheet},
- * handling regular periods, short/long front and back stubs, step-up coupons,
- * amortizing principal schedules, and business-day roll adjustments.
+ * handling regular periods, month-end preservation, short/long front and back stubs,
+ * step-up coupons, on-cycle and off-cycle principal amortization, and business-day rolls.
  */
 public final class CashFlowScheduleGenerator {
 
@@ -31,40 +31,75 @@ public final class CashFlowScheduleGenerator {
         if (termSheet.frequency() == CouponFrequency.ZERO) {
             return generateZeroCouponSchedule(termSheet);
         }
+
         List<LocalDate> unadjustedDates = buildUnadjustedDates(termSheet);
         int monthsPerPeriod = termSheet.frequency().monthsPerPeriod();
         int freq = termSheet.frequency().paymentsPerYear();
 
-        List<CashFlow> schedule = new ArrayList<>(unadjustedDates.size() - 1);
+        List<CashFlow> schedule = new ArrayList<>();
         BigDecimal remainingNotional = termSheet.faceValue();
         List<AmortizationStep> amortSteps = termSheet.amortizationSchedule();
         int amortCursor = 0;
+        int periodCounter = 0;
 
         for (int i = 0; i < unadjustedDates.size() - 1; i++) {
-            LocalDate unadjStart = unadjustedDates.get(i);
-            LocalDate unadjEnd = unadjustedDates.get(i + 1);
+            LocalDate periodStart = unadjustedDates.get(i);
+            LocalDate periodEnd = unadjustedDates.get(i + 1);
             boolean isFirst = (i == 0);
             boolean isLast = (i == unadjustedDates.size() - 2);
+            boolean isStub = isStubPeriod(periodStart, periodEnd, monthsPerPeriod);
 
-            LocalDate expectedRegularEnd = unadjStart.plusMonths(monthsPerPeriod);
-            boolean isStub = !expectedRegularEnd.equals(unadjEnd);
+            BigDecimal couponRate = termSheet.effectiveCouponRate(periodEnd);
+            BigDecimal periodCouponAccrued = BigDecimal.ZERO;
+            LocalDate subStart = periodStart;
 
-            LocalDate adjStart = isFirst
-                    ? unadjStart
-                    : termSheet.calendar().adjust(unadjStart, termSheet.businessDayConvention());
-            LocalDate adjEnd = termSheet.calendar().adjust(unadjEnd, termSheet.businessDayConvention());
+            // Emit independent principal-only cash flows on off-cycle amortization dates
+            while (amortCursor < amortSteps.size() && amortSteps.get(amortCursor).paymentDate().isBefore(periodEnd)) {
+                LocalDate amortDate = amortSteps.get(amortCursor).paymentDate();
+                BigDecimal principalAtDate = BigDecimal.ZERO;
+                while (amortCursor < amortSteps.size() && amortSteps.get(amortCursor).paymentDate().equals(amortDate)) {
+                    principalAtDate = principalAtDate.add(amortSteps.get(amortCursor).principalAmount(), MC);
+                    amortCursor++;
+                }
 
-            BigDecimal yearFraction = computePeriodYearFraction(
-                    termSheet.dayCount(), unadjStart, unadjEnd, monthsPerPeriod, freq, isFirst, isLast, isStub);
+                BigDecimal subYf = computeSubPeriodYearFraction(
+                        termSheet.dayCount(), subStart, amortDate, periodStart, periodEnd,
+                        monthsPerPeriod, freq, isFirst, isLast, isStub);
+                periodCouponAccrued = periodCouponAccrued.add(
+                        remainingNotional.multiply(couponRate, MC).multiply(subYf, MC), MC);
 
-            BigDecimal couponRate = termSheet.effectiveCouponRate(unadjEnd);
-            BigDecimal couponAmount = remainingNotional
-                    .multiply(couponRate, MC)
-                    .multiply(yearFraction, MC)
-                    .setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN);
+                principalAtDate = principalAtDate.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN);
+                remainingNotional = remainingNotional.subtract(principalAtDate, MC).max(BigDecimal.ZERO);
+
+                periodCounter++;
+                LocalDate adjSubStart = adjustDate(termSheet, subStart, periodCounter == 1);
+                LocalDate adjAmort = termSheet.calendar().adjust(amortDate, termSheet.businessDayConvention());
+                schedule.add(new CashFlow(
+                        periodCounter,
+                        adjSubStart,
+                        adjAmort,
+                        subStart,
+                        amortDate,
+                        adjAmort,
+                        subYf,
+                        BigDecimal.ZERO,
+                        BigDecimal.ZERO.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN),
+                        principalAtDate,
+                        principalAtDate,
+                        remainingNotional.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN),
+                        false
+                ));
+                subStart = amortDate;
+            }
+
+            BigDecimal tailYf = computeSubPeriodYearFraction(
+                    termSheet.dayCount(), subStart, periodEnd, periodStart, periodEnd,
+                    monthsPerPeriod, freq, isFirst, isLast, isStub);
+            periodCouponAccrued = periodCouponAccrued.add(
+                    remainingNotional.multiply(couponRate, MC).multiply(tailYf, MC), MC);
 
             BigDecimal principalPayment = BigDecimal.ZERO;
-            while (amortCursor < amortSteps.size() && !amortSteps.get(amortCursor).paymentDate().isAfter(unadjEnd)) {
+            while (amortCursor < amortSteps.size() && amortSteps.get(amortCursor).paymentDate().equals(periodEnd)) {
                 principalPayment = principalPayment.add(amortSteps.get(amortCursor).principalAmount(), MC);
                 amortCursor++;
             }
@@ -73,26 +108,30 @@ public final class CashFlowScheduleGenerator {
                     principalPayment = principalPayment.add(amortSteps.get(amortCursor).principalAmount(), MC);
                     amortCursor++;
                 }
-                BigDecimal scheduledSoFar = remainingNotional.subtract(principalPayment, MC);
-                if (scheduledSoFar.compareTo(BigDecimal.ZERO) > 0) {
-                    principalPayment = principalPayment.add(scheduledSoFar, MC);
+                BigDecimal residual = remainingNotional.subtract(principalPayment, MC);
+                if (residual.compareTo(BigDecimal.ZERO) > 0) {
+                    principalPayment = principalPayment.add(residual, MC);
                 } else {
                     principalPayment = remainingNotional;
                 }
             }
 
             principalPayment = principalPayment.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN);
+            BigDecimal couponAmount = periodCouponAccrued.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN);
             remainingNotional = remainingNotional.subtract(principalPayment, MC).max(BigDecimal.ZERO);
             BigDecimal totalAmount = couponAmount.add(principalPayment, MC).setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN);
 
+            periodCounter++;
+            LocalDate adjSubStart = adjustDate(termSheet, subStart, periodCounter == 1);
+            LocalDate adjEnd = termSheet.calendar().adjust(periodEnd, termSheet.businessDayConvention());
             schedule.add(new CashFlow(
-                    i + 1,
-                    adjStart,
+                    periodCounter,
+                    adjSubStart,
                     adjEnd,
-                    unadjStart,
-                    unadjEnd,
+                    subStart,
+                    periodEnd,
                     adjEnd,
-                    yearFraction,
+                    tailYf,
                     couponRate,
                     couponAmount,
                     principalPayment,
@@ -105,27 +144,104 @@ public final class CashFlowScheduleGenerator {
         return Collections.unmodifiableList(schedule);
     }
 
+    /**
+     * Computes exact ICMA-aware year fraction for any interval {@code [subStart, subEnd]}
+     * inside an enclosing coupon period {@code [periodStart, periodEnd]}.
+     */
+    public static BigDecimal computeSubPeriodYearFraction(
+            DayCountConvention dayCount,
+            LocalDate subStart,
+            LocalDate subEnd,
+            LocalDate periodStart,
+            LocalDate periodEnd,
+            int monthsPerPeriod,
+            int frequency,
+            boolean isFirst,
+            boolean isLast,
+            boolean isStub
+    ) {
+        if (!(dayCount instanceof DayCountConvention.ActualActualIcma)) {
+            return dayCount.yearFraction(subStart, subEnd, periodStart, periodEnd, frequency);
+        }
+        if (frequency <= 0 || monthsPerPeriod <= 0) {
+            return DayCountConvention.icmaBackwardYearFraction(subStart, subEnd, periodEnd, 12, 1);
+        }
+        if (!isStub) {
+            return dayCount.yearFraction(subStart, subEnd, periodStart, periodEnd, frequency);
+        }
+        if (isFirst) {
+            return DayCountConvention.icmaBackwardYearFraction(subStart, subEnd, periodEnd, monthsPerPeriod, frequency);
+        }
+        if (isLast) {
+            return DayCountConvention.icmaForwardYearFraction(subStart, subEnd, periodStart, monthsPerPeriod, frequency);
+        }
+        return dayCount.yearFraction(subStart, subEnd, periodStart, periodEnd, frequency);
+    }
+
     private static List<CashFlow> generateZeroCouponSchedule(BondTermSheet termSheet) {
         LocalDate issue = termSheet.issueDate();
         LocalDate maturity = termSheet.maturityDate();
+        List<AmortizationStep> amortSteps = termSheet.amortizationSchedule();
+
+        List<CashFlow> schedule = new ArrayList<>();
+        BigDecimal remainingNotional = termSheet.faceValue();
+        LocalDate cursor = issue;
+        int idx = 0;
+
+        int i = 0;
+        while (i < amortSteps.size() && amortSteps.get(i).paymentDate().isBefore(maturity)) {
+            LocalDate amortDate = amortSteps.get(i).paymentDate();
+            BigDecimal principalAtDate = BigDecimal.ZERO;
+            while (i < amortSteps.size() && amortSteps.get(i).paymentDate().equals(amortDate)) {
+                principalAtDate = principalAtDate.add(amortSteps.get(i).principalAmount(), MC);
+                i++;
+            }
+            principalAtDate = principalAtDate.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN);
+            remainingNotional = remainingNotional.subtract(principalAtDate, MC).max(BigDecimal.ZERO);
+
+            idx++;
+            BigDecimal yf = computeSubPeriodYearFraction(
+                    termSheet.dayCount(), cursor, amortDate, issue, maturity, 12, 1, true, false, true);
+            LocalDate adjPay = termSheet.calendar().adjust(amortDate, termSheet.businessDayConvention());
+            schedule.add(new CashFlow(
+                    idx,
+                    adjustDate(termSheet, cursor, idx == 1),
+                    adjPay,
+                    cursor,
+                    amortDate,
+                    adjPay,
+                    yf,
+                    BigDecimal.ZERO,
+                    BigDecimal.ZERO.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN),
+                    principalAtDate,
+                    principalAtDate,
+                    remainingNotional.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN),
+                    false
+            ));
+            cursor = amortDate;
+        }
+
+        idx++;
+        BigDecimal finalPrincipal = remainingNotional.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN);
+        BigDecimal yf = computeSubPeriodYearFraction(
+                termSheet.dayCount(), cursor, maturity, issue, maturity, 12, 1, true, false, true);
         LocalDate payDate = termSheet.calendar().adjust(maturity, termSheet.businessDayConvention());
-        BigDecimal yf = termSheet.dayCount().yearFraction(issue, maturity, issue, maturity, 1);
-        BigDecimal face = termSheet.faceValue().setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN);
-        return List.of(new CashFlow(
-                1,
-                issue,
+        schedule.add(new CashFlow(
+                idx,
+                adjustDate(termSheet, cursor, idx == 1),
                 payDate,
-                issue,
+                cursor,
                 maturity,
                 payDate,
                 yf,
                 BigDecimal.ZERO,
                 BigDecimal.ZERO.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN),
-                face,
-                face,
+                finalPrincipal,
+                finalPrincipal,
                 BigDecimal.ZERO.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN),
                 false
         ));
+        return Collections.unmodifiableList(schedule);
     }
 
     private static List<LocalDate> buildUnadjustedDates(BondTermSheet termSheet) {
@@ -136,8 +252,9 @@ public final class CashFlowScheduleGenerator {
         LocalDate firstCoupon = termSheet.firstCouponDate();
         LocalDate penultimate = termSheet.penultimateCouponDate();
 
-        List<LocalDate> dates = new ArrayList<>();
         if (firstCoupon != null) {
+            boolean preserveEom = isEndOfMonth(firstCoupon) && isEndOfMonth(maturity);
+            List<LocalDate> dates = new ArrayList<>();
             dates.add(issue);
             LocalDate anchorEnd = penultimate != null ? penultimate : maturity;
             LocalDate cursor = firstCoupon;
@@ -145,7 +262,7 @@ public final class CashFlowScheduleGenerator {
             while (cursor.isBefore(anchorEnd)) {
                 dates.add(cursor);
                 step++;
-                cursor = firstCoupon.plusMonths((long) step * stepMonths);
+                cursor = stepMonths(firstCoupon, (long) step * stepMonths, preserveEom);
             }
             if (!dates.getLast().equals(anchorEnd)) {
                 dates.add(anchorEnd);
@@ -157,6 +274,7 @@ public final class CashFlowScheduleGenerator {
         }
 
         LocalDate anchor = penultimate != null ? penultimate : maturity;
+        boolean preserveEom = isEndOfMonth(anchor) && isEndOfMonth(issue);
         List<LocalDate> backward = new ArrayList<>();
         if (penultimate != null) {
             backward.add(maturity);
@@ -166,54 +284,29 @@ public final class CashFlowScheduleGenerator {
         while (cursor.isAfter(issue)) {
             backward.add(cursor);
             step++;
-            cursor = anchor.minusMonths((long) step * stepMonths);
+            cursor = stepMonths(anchor, -(long) step * stepMonths, preserveEom);
         }
         backward.add(issue);
         Collections.reverse(backward);
         return backward;
     }
 
-    /**
-     * Handles ICMA notional reference periods for both short and long stub periods.
-     */
-    private static BigDecimal computePeriodYearFraction(
-            DayCountConvention dayCount,
-            LocalDate start,
-            LocalDate end,
-            int monthsPerPeriod,
-            int frequency,
-            boolean isFirst,
-            boolean isLast,
-            boolean isStub
-    ) {
-        if (!isStub || !(dayCount instanceof DayCountConvention.ActualActualIcma)) {
-            return dayCount.yearFraction(start, end, start, end, frequency);
-        }
+    private static boolean isStubPeriod(LocalDate start, LocalDate end, int monthsPerPeriod) {
+        boolean eomBoth = isEndOfMonth(start) && isEndOfMonth(end);
+        LocalDate expectedRegularEnd = stepMonths(start, monthsPerPeriod, eomBoth);
+        return !expectedRegularEnd.equals(end);
+    }
 
-        if (isFirst) {
-            LocalDate notionalStart = end.minusMonths(monthsPerPeriod);
-            if (!start.isBefore(notionalStart)) {
-                return dayCount.yearFraction(start, end, notionalStart, end, frequency);
-            }
-            // Long first stub: split at notionalStart
-            LocalDate priorNotionalStart = notionalStart.minusMonths(monthsPerPeriod);
-            BigDecimal firstSub = dayCount.yearFraction(start, notionalStart, priorNotionalStart, notionalStart, frequency);
-            BigDecimal secondSub = dayCount.yearFraction(notionalStart, end, notionalStart, end, frequency);
-            return firstSub.add(secondSub, MC);
-        }
+    private static boolean isEndOfMonth(LocalDate date) {
+        return date.getDayOfMonth() == date.lengthOfMonth();
+    }
 
-        if (isLast) {
-            LocalDate notionalEnd = start.plusMonths(monthsPerPeriod);
-            if (!end.isAfter(notionalEnd)) {
-                return dayCount.yearFraction(start, end, start, notionalEnd, frequency);
-            }
-            // Long last stub: split at notionalEnd
-            LocalDate nextNotionalEnd = notionalEnd.plusMonths(monthsPerPeriod);
-            BigDecimal firstSub = dayCount.yearFraction(start, notionalEnd, start, notionalEnd, frequency);
-            BigDecimal secondSub = dayCount.yearFraction(notionalEnd, end, notionalEnd, nextNotionalEnd, frequency);
-            return firstSub.add(secondSub, MC);
-        }
+    private static LocalDate stepMonths(LocalDate anchor, long monthsOffset, boolean preserveEom) {
+        LocalDate shifted = anchor.plusMonths(monthsOffset);
+        return preserveEom ? shifted.withDayOfMonth(shifted.lengthOfMonth()) : shifted;
+    }
 
-        return dayCount.yearFraction(start, end, start, end, frequency);
+    private static LocalDate adjustDate(BondTermSheet termSheet, LocalDate date, boolean isIssueStart) {
+        return isIssueStart ? date : termSheet.calendar().adjust(date, termSheet.businessDayConvention());
     }
 }

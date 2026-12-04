@@ -138,12 +138,31 @@ form.addEventListener('submit', (e) => {
   runValuation();
 });
 
+let samplePresets = [];
+let sampleCursor = 0;
+
 samplesBtn.addEventListener('click', async () => {
-  setStatus('Fetching sample archetype valuations from Java engine...');
+  setStatus('Loading institutional archetype into workbench...');
   try {
-    const resp = await fetch('/api/v1/samples');
-    const data = await resp.json();
-    setStatus(`Loaded ${data.archetypeCount} institutional archetypes. Valuing primary bond...`);
+    if (samplePresets.length === 0) {
+      const resp = await fetch('/api/v1/samples');
+      const data = await resp.json();
+      samplePresets = data.presets || [];
+    }
+    if (samplePresets.length > 0) {
+      const preset = samplePresets[sampleCursor % samplePresets.length];
+      sampleCursor++;
+      document.getElementById('instrumentId').value = preset.instrumentId;
+      document.getElementById('faceValue').value = preset.faceValue;
+      document.getElementById('issueDate').value = preset.issueDate;
+      document.getElementById('maturityDate').value = preset.maturityDate;
+      document.getElementById('settlementDate').value = preset.settlementDate;
+      document.getElementById('couponRate').value = Number(preset.couponRatePct).toFixed(2);
+      document.getElementById('frequency').value = preset.frequency;
+      document.getElementById('dayCount').value = preset.dayCount;
+      document.getElementById('flatYield').value = Number(preset.yieldPct).toFixed(4);
+      setStatus(`Loaded archetype ${sampleCursor}/${samplePresets.length}: ${preset.instrumentId}`);
+    }
     await runValuation();
   } catch (err) {
     setStatus(err.message, true);

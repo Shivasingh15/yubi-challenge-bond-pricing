@@ -13,7 +13,7 @@ import java.util.Objects;
 
 /**
  * Evaluates price elasticity of demand, arc elasticity, yield elasticity, and
- * market-clearing yield/price for institutional bond issuance.
+ * market-clearing yield/price for institutional bond issuance without silent failure fallbacks.
  */
 public final class PriceElasticityEngine {
 
@@ -80,9 +80,18 @@ public final class PriceElasticityEngine {
         String regime = classifyRegime(pointEd);
 
         ClearingOutcome clearing = solveClearingPrice(
-                termSheet, baseMarketData, model, targetIssuanceQuantity.doubleValue(), refClean);
+                termSheet, baseMarketData, model, targetIssuanceQuantity.doubleValue());
+
         double fillRatio = Math.min(1.0, clearing.clearingQty() / targetIssuanceQuantity.doubleValue());
-        double marginalFundingBps = (clearing.clearingYield() - refYield) * 10_000.0;
+        BigDecimal clearingCleanBd = clearing.clearingCleanPrice() != null
+                ? BigDecimal.valueOf(clearing.clearingCleanPrice()).setScale(6, RoundingMode.HALF_EVEN)
+                : null;
+        BigDecimal clearingYieldBd = clearing.clearingYield() != null
+                ? BigDecimal.valueOf(clearing.clearingYield()).setScale(8, RoundingMode.HALF_EVEN)
+                : null;
+        BigDecimal marginalCostBd = clearing.clearingYield() != null
+                ? BigDecimal.valueOf((clearing.clearingYield() - refYield) * 10_000.0).setScale(4, RoundingMode.HALF_EVEN)
+                : null;
 
         return new ElasticityAnalysisResult(
                 termSheet.instrumentId(),
@@ -94,11 +103,13 @@ public final class PriceElasticityEngine {
                 BigDecimal.valueOf(yieldElasticity).setScale(6, RoundingMode.HALF_EVEN),
                 regime,
                 targetIssuanceQuantity.setScale(4, RoundingMode.HALF_EVEN),
-                BigDecimal.valueOf(clearing.clearingCleanPrice()).setScale(6, RoundingMode.HALF_EVEN),
-                BigDecimal.valueOf(clearing.clearingYield()).setScale(8, RoundingMode.HALF_EVEN),
+                clearing.achieved(),
+                clearing.status(),
+                clearingCleanBd,
+                clearingYieldBd,
                 BigDecimal.valueOf(clearing.clearingQty()).setScale(4, RoundingMode.HALF_EVEN),
                 BigDecimal.valueOf(fillRatio).setScale(6, RoundingMode.HALF_EVEN),
-                BigDecimal.valueOf(marginalFundingBps).setScale(4, RoundingMode.HALF_EVEN),
+                marginalCostBd,
                 List.copyOf(grid)
         );
     }
@@ -147,34 +158,56 @@ public final class PriceElasticityEngine {
             BondTermSheet termSheet,
             MarketDataSnapshot baseMarketData,
             ElasticityModel model,
-            double targetQty,
-            double fallbackCleanPrice
+            double targetQty
     ) {
-        double clearingPrice = switch (model) {
+        return switch (model) {
             case ElasticityModel.ConstantElasticity ce -> {
                 double ratio = targetQty / ce.baseQuantity().doubleValue();
-                yield ce.basePrice().doubleValue() * Math.pow(ratio, 1.0 / ce.elasticityCoefficient().doubleValue());
+                double clearingPrice = ce.basePrice().doubleValue()
+                        * Math.pow(ratio, 1.0 / ce.elasticityCoefficient().doubleValue());
+                yield resolvePriceOutcome(termSheet, baseMarketData, clearingPrice, model.quantityAtPrice(clearingPrice), true, "CLEARED");
             }
             case ElasticityModel.LinearDemand ld -> {
-                double p = (targetQty - ld.interceptQuantity().doubleValue()) / ld.slopePerUnitPrice().doubleValue();
-                yield Math.max(1.0, p);
+                double maxDemand = ld.interceptQuantity().doubleValue();
+                if (targetQty > maxDemand) {
+                    yield new ClearingOutcome(false, "UNREACHABLE_ISSUANCE_QUANTITY", null, null, maxDemand);
+                }
+                double clearingPrice = (targetQty - maxDemand) / ld.slopePerUnitPrice().doubleValue();
+                if (clearingPrice <= 0.0) {
+                    yield new ClearingOutcome(false, "UNREACHABLE_NON_POSITIVE_PRICE", null, null, maxDemand);
+                }
+                yield resolvePriceOutcome(termSheet, baseMarketData, clearingPrice, model.quantityAtPrice(clearingPrice), true, "CLEARED");
             }
             case ElasticityModel.OrderBookDemand ob -> {
                 double cumQty = 0.0;
                 double lastPrice = ob.bids().getLast().limitCleanPrice().doubleValue();
+                boolean cleared = false;
                 for (ElasticityModel.OrderBookDemand.OrderBid bid : ob.bids()) {
                     cumQty += bid.quantity().doubleValue();
                     lastPrice = bid.limitCleanPrice().doubleValue();
                     if (cumQty >= targetQty) {
+                        cleared = true;
                         break;
                     }
                 }
-                yield lastPrice;
+                double filledQty = model.quantityAtPrice(lastPrice);
+                String status = cleared ? "CLEARED" : "INSUFFICIENT_ORDER_BOOK_DEPTH";
+                yield resolvePriceOutcome(termSheet, baseMarketData, lastPrice, filledQty, cleared, status);
             }
         };
+    }
 
-        clearingPrice = Math.max(1.0, clearingPrice);
-        double clearingQty = model.quantityAtPrice(clearingPrice);
+    private ClearingOutcome resolvePriceOutcome(
+            BondTermSheet termSheet,
+            MarketDataSnapshot baseMarketData,
+            double clearingPrice,
+            double clearingQty,
+            boolean capacitySatisfied,
+            String statusIfSolved
+    ) {
+        if (!Double.isFinite(clearingPrice) || clearingPrice <= 0.0) {
+            return new ClearingOutcome(false, "UNREACHABLE_CLEARING_PRICE", null, null, clearingQty);
+        }
         try {
             PricingResult cleared = pricingEngine.price(
                     termSheet,
@@ -183,19 +216,24 @@ public final class PriceElasticityEngine {
                             BigDecimal.valueOf(clearingPrice).setScale(6, RoundingMode.HALF_EVEN)
                     )
             );
-            return new ClearingOutcome(clearingPrice, cleared.yieldToMaturity().doubleValue(), clearingQty);
-        } catch (RuntimeException ex) {
-            PricingResult fallback = pricingEngine.price(
-                    termSheet,
-                    MarketDataSnapshot.fromCleanPrice(
-                            baseMarketData.settlementDate(),
-                            BigDecimal.valueOf(fallbackCleanPrice).setScale(6, RoundingMode.HALF_EVEN)
-                    )
+            return new ClearingOutcome(
+                    capacitySatisfied,
+                    statusIfSolved,
+                    clearingPrice,
+                    cleared.yieldToMaturity().doubleValue(),
+                    clearingQty
             );
-            return new ClearingOutcome(fallbackCleanPrice, fallback.yieldToMaturity().doubleValue(), model.quantityAtPrice(fallbackCleanPrice));
+        } catch (RuntimeException ex) {
+            return new ClearingOutcome(false, "UNSOLVABLE_CLEARING_YIELD: " + ex.getMessage(), clearingPrice, null, clearingQty);
         }
     }
 
-    private record ClearingOutcome(double clearingCleanPrice, double clearingYield, double clearingQty) {
+    private record ClearingOutcome(
+            boolean achieved,
+            String status,
+            Double clearingCleanPrice,
+            Double clearingYield,
+            double clearingQty
+    ) {
     }
 }

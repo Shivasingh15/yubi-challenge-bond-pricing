@@ -16,6 +16,8 @@ public record ElasticityAnalysisResult(
         BigDecimal yieldElasticity,
         String elasticityRegime,
         BigDecimal targetIssuanceQuantity,
+        boolean clearingAchieved,
+        String clearingStatus,
         BigDecimal clearingCleanPrice,
         BigDecimal clearingYield,
         BigDecimal clearingQuantity,

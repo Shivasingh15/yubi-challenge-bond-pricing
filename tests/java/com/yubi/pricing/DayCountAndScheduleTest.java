@@ -101,4 +101,52 @@ class DayCountAndScheduleTest {
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
         assertThat(totalPrincipal).isEqualByComparingTo("1000");
     }
+
+    @Test
+    void offCycleAmortizationDatesShouldEmitOnExactDateAndSplitCouponAccrual() {
+        BondTermSheet ts = BondTermSheet.builder("OFF-CYCLE-AMORT")
+                .faceValue(1000)
+                .issueDate(LocalDate.of(2026, 1, 1))
+                .maturityDate(LocalDate.of(2027, 1, 1))
+                .couponRate(0.08)
+                .frequency(CouponFrequency.ANNUAL)
+                .dayCount(DayCountConvention.Actual365Fixed.INSTANCE)
+                .businessDayConvention(BusinessDayConvention.UNADJUSTED)
+                .amortizationSchedule(List.of(
+                        new AmortizationStep(LocalDate.of(2026, 7, 1), BigDecimal.valueOf(500))
+                ))
+                .build();
+
+        List<CashFlow> flows = CashFlowScheduleGenerator.generate(ts);
+        assertThat(flows).hasSize(2);
+        assertThat(flows.get(0).paymentDate()).isEqualTo(LocalDate.of(2026, 7, 1));
+        assertThat(flows.get(0).principalAmount()).isEqualByComparingTo("500");
+        assertThat(flows.get(0).couponAmount()).isEqualByComparingTo("0");
+        assertThat(flows.get(1).paymentDate()).isEqualTo(LocalDate.of(2027, 1, 1));
+        assertThat(flows.get(1).principalAmount()).isEqualByComparingTo("500");
+
+        // 181 days on 1000 + 184 days on 500 at 8% ACT/365F
+        double expectedCoupon = 1000.0 * 0.08 * (181.0 / 365.0) + 500.0 * 0.08 * (184.0 / 365.0);
+        assertThat(flows.get(1).couponAmount().doubleValue()).isCloseTo(expectedCoupon, within(1e-5));
+    }
+
+    @Test
+    void monthEndCouponScheduleShouldPreserveEndOfMonthDates() {
+        BondTermSheet aprilEom = BondTermSheet.builder("EOM-APRIL")
+                .faceValue(1000)
+                .issueDate(LocalDate.of(2026, 4, 30))
+                .maturityDate(LocalDate.of(2028, 4, 30))
+                .couponRate(0.07)
+                .frequency(CouponFrequency.SEMI_ANNUAL)
+                .dayCount(DayCountConvention.Thirty360Us.INSTANCE)
+                .businessDayConvention(BusinessDayConvention.UNADJUSTED)
+                .build();
+
+        List<CashFlow> flows = CashFlowScheduleGenerator.generate(aprilEom);
+        assertThat(flows).hasSize(4);
+        assertThat(flows.get(0).unadjustedEnd()).isEqualTo(LocalDate.of(2026, 10, 31));
+        assertThat(flows.get(1).unadjustedEnd()).isEqualTo(LocalDate.of(2027, 4, 30));
+        assertThat(flows.get(2).unadjustedEnd()).isEqualTo(LocalDate.of(2027, 10, 31));
+        assertThat(flows.get(3).unadjustedEnd()).isEqualTo(LocalDate.of(2028, 4, 30));
+    }
 }

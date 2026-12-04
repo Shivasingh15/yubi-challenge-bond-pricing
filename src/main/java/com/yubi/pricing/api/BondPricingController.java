@@ -72,8 +72,27 @@ public class BondPricingController {
         List<PricingResult> results = archetypes.stream()
                 .map(item -> pricingEngine.price(item.termSheet(), item.marketData()))
                 .toList();
+        List<Map<String, Object>> presets = archetypes.stream()
+                .map(item -> {
+                    var ts = item.termSheet();
+                    var md = item.marketData();
+                    double ytm = pricingEngine.price(ts, md).yieldToMaturity().doubleValue();
+                    return Map.<String, Object>of(
+                            "instrumentId", ts.instrumentId(),
+                            "faceValue", ts.faceValue(),
+                            "issueDate", ts.issueDate().toString(),
+                            "maturityDate", ts.maturityDate().toString(),
+                            "settlementDate", md.settlementDate().toString(),
+                            "couponRatePct", ts.couponRate().doubleValue() * 100.0,
+                            "frequency", ts.frequency().name(),
+                            "dayCount", ts.dayCount().code(),
+                            "yieldPct", Math.round(ytm * 10_000_000.0) / 100_000.0
+                    );
+                })
+                .toList();
         return Map.of(
                 "archetypeCount", results.size(),
+                "presets", presets,
                 "results", results
         );
     }

@@ -33,6 +33,68 @@ public sealed interface DayCountConvention
         return yearFraction(start, end, start, end, 1);
     }
 
+    /**
+     * Computes ACT/ACT (ICMA) year fraction across one or more notional periods anchored
+     * backward from {@code anchorEnd} (used for zero-coupon bonds and first stubs).
+     */
+    static BigDecimal icmaBackwardYearFraction(
+            LocalDate start,
+            LocalDate end,
+            LocalDate anchorEnd,
+            int monthsPerPeriod,
+            int frequency
+    ) {
+        validateDates(start, end);
+        if (start.equals(end)) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal total = BigDecimal.ZERO;
+        LocalDate refEnd = anchorEnd;
+        int step = 0;
+        while (refEnd.isAfter(start)) {
+            step++;
+            LocalDate refStart = anchorEnd.minusMonths((long) step * monthsPerPeriod);
+            LocalDate subStart = start.isAfter(refStart) ? start : refStart;
+            LocalDate subEnd = end.isBefore(refEnd) ? end : refEnd;
+            if (subEnd.isAfter(subStart)) {
+                total = total.add(ActualActualIcma.INSTANCE.yearFraction(subStart, subEnd, refStart, refEnd, frequency), MC);
+            }
+            refEnd = refStart;
+        }
+        return total;
+    }
+
+    /**
+     * Computes ACT/ACT (ICMA) year fraction across one or more notional periods anchored
+     * forward from {@code anchorStart} (used for back stubs).
+     */
+    static BigDecimal icmaForwardYearFraction(
+            LocalDate start,
+            LocalDate end,
+            LocalDate anchorStart,
+            int monthsPerPeriod,
+            int frequency
+    ) {
+        validateDates(start, end);
+        if (start.equals(end)) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal total = BigDecimal.ZERO;
+        LocalDate refStart = anchorStart;
+        int step = 0;
+        while (refStart.isBefore(end)) {
+            step++;
+            LocalDate refEnd = anchorStart.plusMonths((long) step * monthsPerPeriod);
+            LocalDate subStart = start.isAfter(refStart) ? start : refStart;
+            LocalDate subEnd = end.isBefore(refEnd) ? end : refEnd;
+            if (subEnd.isAfter(subStart)) {
+                total = total.add(ActualActualIcma.INSTANCE.yearFraction(subStart, subEnd, refStart, refEnd, frequency), MC);
+            }
+            refStart = refEnd;
+        }
+        return total;
+    }
+
     static DayCountConvention fromCode(String code) {
         if (code == null || code.isBlank()) {
             throw new IllegalArgumentException("Day-count convention code must not be blank");

@@ -33,6 +33,12 @@ public record YieldCurve(List<CurvePoint> points, boolean continuousCompounding)
             throw new IllegalArgumentException("YieldCurve must contain at least one CurvePoint");
         }
         points = points.stream().sorted(Comparator.naturalOrder()).toList();
+        for (int i = 1; i < points.size(); i++) {
+            if (Math.abs(points.get(i).tenorYears() - points.get(i - 1).tenorYears()) < 1e-12) {
+                throw new IllegalArgumentException(
+                        "Duplicate yield curve tenor is ambiguous: " + points.get(i).tenorYears());
+            }
+        }
     }
 
     public static YieldCurve flat(double annualRate) {

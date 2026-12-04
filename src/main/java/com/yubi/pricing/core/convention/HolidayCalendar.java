@@ -38,13 +38,28 @@ public final class HolidayCalendar {
     }
 
     public static HolidayCalendar fromCode(String code) {
+        return fromCode(code, Collections.emptySet());
+    }
+
+    public static HolidayCalendar fromCode(String code, Set<LocalDate> extraHolidays) {
+        HolidayCalendar base;
         if (code == null || code.isBlank() || "WEEKEND_ONLY".equalsIgnoreCase(code)) {
-            return WEEKEND_ONLY;
+            base = WEEKEND_ONLY;
+        } else if ("IN_DEBT".equalsIgnoreCase(code) || "INDIA".equalsIgnoreCase(code)) {
+            base = IN_DEBT;
+        } else {
+            throw new IllegalArgumentException("Unsupported calendar code: " + code);
         }
-        if ("IN_DEBT".equalsIgnoreCase(code) || "INDIA".equalsIgnoreCase(code)) {
-            return IN_DEBT;
+        if (extraHolidays == null || extraHolidays.isEmpty()) {
+            return base;
         }
-        throw new IllegalArgumentException("Unsupported calendar code: " + code);
+        var merged = new java.util.HashSet<>(base.holidays);
+        merged.addAll(extraHolidays);
+        return new HolidayCalendar(base.code + "+CUSTOM", merged);
+    }
+
+    public Set<LocalDate> holidays() {
+        return holidays;
     }
 
     public String code() {

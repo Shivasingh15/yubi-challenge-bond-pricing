@@ -21,13 +21,21 @@ import jakarta.validation.constraints.PositiveOrZero;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Set;
 
 /**
- * REST API request/response DTOs and domain mappers.
+ * REST API request/response DTOs and validated domain mappers.
  */
 public final class BondPricingDto {
 
     private BondPricingDto() {
+    }
+
+    private static <T> T requireParam(T value, String fieldName) {
+        if (value == null) {
+            throw new IllegalArgumentException(fieldName + " is required");
+        }
+        return value;
     }
 
     public record CouponStepInput(
@@ -52,6 +60,7 @@ public final class BondPricingDto {
             @NotBlank String dayCount,
             BusinessDayConvention businessDayConvention,
             String calendarCode,
+            Set<LocalDate> customHolidays,
             LocalDate firstCouponDate,
             LocalDate penultimateCouponDate,
             Integer exDividendDays,
@@ -65,6 +74,8 @@ public final class BondPricingDto {
             List<AmortizationStep> amort = amortizationSchedule == null ? List.of() : amortizationSchedule.stream()
                     .map(a -> new AmortizationStep(a.paymentDate(), a.principalAmount()))
                     .toList();
+            HolidayCalendar cal = HolidayCalendar.fromCode(
+                    calendarCode, customHolidays == null ? Set.of() : customHolidays);
             return new BondTermSheet(
                     instrumentId,
                     faceValue,
@@ -74,7 +85,7 @@ public final class BondPricingDto {
                     frequency,
                     DayCountConvention.fromCode(dayCount),
                     businessDayConvention,
-                    HolidayCalendar.fromCode(calendarCode),
+                    cal,
                     firstCouponDate,
                     penultimateCouponDate,
                     exDividendDays == null ? 0 : exDividendDays,
@@ -97,6 +108,9 @@ public final class BondPricingDto {
             BigDecimal quotedDirtyPrice
     ) {
         public MarketDataSnapshot toDomain() {
+            if (flatYield != null && yieldCurvePoints != null && !yieldCurvePoints.isEmpty()) {
+                throw new IllegalArgumentException("Supply either flatYield or yieldCurvePoints, not both");
+            }
             YieldCurve curve = null;
             if (yieldCurvePoints != null && !yieldCurvePoints.isEmpty()) {
                 List<YieldCurve.CurvePoint> pts = yieldCurvePoints.stream()
@@ -104,7 +118,9 @@ public final class BondPricingDto {
                         .toList();
                 curve = new YieldCurve(pts, Boolean.TRUE.equals(continuousCompounding));
             } else if (flatYield != null) {
-                curve = YieldCurve.flat(flatYield);
+                curve = new YieldCurve(
+                        List.of(new YieldCurve.CurvePoint(1.0, flatYield)),
+                        Boolean.TRUE.equals(continuousCompounding));
             }
             return new MarketDataSnapshot(
                     settlementDate,
@@ -153,10 +169,14 @@ public final class BondPricingDto {
         public ElasticityModel toModel() {
             return switch (modelType.trim().toUpperCase()) {
                 case "CONSTANT_ELASTICITY", "ISO_ELASTIC" -> new ElasticityModel.ConstantElasticity(
-                        basePrice, baseQuantity, elasticityCoefficient);
-                case "LINEAR" -> new ElasticityModel.LinearDemand(interceptQuantity, slopePerUnitPrice);
+                        requireParam(basePrice, "basePrice"),
+                        requireParam(baseQuantity, "baseQuantity"),
+                        requireParam(elasticityCoefficient, "elasticityCoefficient"));
+                case "LINEAR" -> new ElasticityModel.LinearDemand(
+                        requireParam(interceptQuantity, "interceptQuantity"),
+                        requireParam(slopePerUnitPrice, "slopePerUnitPrice"));
                 case "ORDER_BOOK" -> new ElasticityModel.OrderBookDemand(
-                        orderBids == null ? List.of() : orderBids.stream()
+                        requireParam(orderBids, "orderBids").stream()
                                 .map(b -> new ElasticityModel.OrderBookDemand.OrderBid(
                                         b.investorId(), b.limitCleanPrice(), b.quantity()))
                                 .toList());

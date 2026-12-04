@@ -102,6 +102,7 @@ class BondPricingInvariantProperties {
         BatchPricingReport parallel = batchEngine.priceBatch(batch, 6);
 
         assertThat(single.deterministicChecksum()).isEqualTo(parallel.deterministicChecksum());
+        assertThat(parallel.results()).isEqualTo(single.results());
 
         BigDecimal principalSum = single.results().getFirst().schedule().stream()
                 .map(CashFlow::principalAmount)

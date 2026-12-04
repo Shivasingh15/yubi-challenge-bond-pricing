@@ -145,13 +145,14 @@ public final class EvaluationRunner {
 
     private static void printElasticitySummary(String label, ElasticityAnalysisResult res) {
         System.out.printf(Locale.US,
-                "  * %s%n    Point E_d=%.4f (%s), Arc E_d=%.4f, Clearing Price=%.4f @ Clearing YTM=%.4f%%, FillRatio=%.2f%%, MarginalCost=%+.2f bps%n",
+                "  * %s%n    Point E_d=%.4f (%s), Arc E_d=%.4f, Status=%s, Clearing Price=%.4f @ Clearing YTM=%.4f%%, FillRatio=%.2f%%, MarginalCost=%+.2f bps%n",
                 label,
                 res.pointPriceElasticity(),
                 res.elasticityRegime(),
                 res.arcPriceElasticity(),
+                res.clearingStatus(),
                 res.clearingCleanPrice(),
-                res.clearingYield().multiply(BigDecimal.valueOf(100)),
+                res.clearingYield() != null ? res.clearingYield().multiply(BigDecimal.valueOf(100)) : null,
                 res.fillRatio().multiply(BigDecimal.valueOf(100)),
                 res.marginalFundingCostBps());
         for (DemandSensitivityPoint pt : res.sensitivityGrid()) {

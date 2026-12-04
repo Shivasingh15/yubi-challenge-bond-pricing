@@ -19,8 +19,15 @@ public record MarketDataSnapshot(
     public MarketDataSnapshot {
         Objects.requireNonNull(settlementDate, "settlementDate must not be null");
         creditSpreadBps = creditSpreadBps == null ? BigDecimal.ZERO : creditSpreadBps;
-        if (yieldCurve == null && quotedCleanPrice == null && quotedDirtyPrice == null) {
-            throw new IllegalArgumentException("Either yieldCurve, quotedCleanPrice, or quotedDirtyPrice must be supplied");
+        int suppliedInputs = (yieldCurve != null ? 1 : 0)
+                + (quotedCleanPrice != null ? 1 : 0)
+                + (quotedDirtyPrice != null ? 1 : 0);
+        if (suppliedInputs != 1) {
+            throw new IllegalArgumentException(
+                    "Exactly one valuation input must be supplied (yieldCurve, quotedCleanPrice, or quotedDirtyPrice)");
+        }
+        if (yieldCurve == null && creditSpreadBps.compareTo(BigDecimal.ZERO) != 0) {
+            throw new IllegalArgumentException("creditSpreadBps requires a yieldCurve");
         }
         if (quotedCleanPrice != null && quotedCleanPrice.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("quotedCleanPrice must be positive");

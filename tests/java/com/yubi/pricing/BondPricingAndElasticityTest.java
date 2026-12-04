@@ -25,6 +25,7 @@ import java.time.LocalDate;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -182,6 +183,186 @@ class BondPricingAndElasticityTest {
         PricingResult roundTrip = engine.price(
                 rolledBond, MarketDataSnapshot.fromYield(LocalDate.of(2026, 1, 15), distressed.yieldToMaturity().doubleValue()));
         assertThat(roundTrip.cleanPrice().doubleValue()).isCloseTo(180.0, within(1e-3));
+    }
+
+    @Test
+    void fiveYearZeroCouponWithIcmaShouldPriceAccurately() {
+        LocalDate issue = LocalDate.of(2026, 6, 15);
+        BondTermSheet zeroIcma = BondTermSheet.builder("ZERO-5Y-ICMA")
+                .faceValue(1000)
+                .issueDate(issue)
+                .maturityDate(LocalDate.of(2031, 6, 15))
+                .couponRate(0.0)
+                .frequency(CouponFrequency.ZERO)
+                .dayCount(DayCountConvention.ActualActualIcma.INSTANCE)
+                .build();
+
+        PricingResult result = engine.price(zeroIcma, MarketDataSnapshot.fromYield(issue, 0.10));
+        double expected = 1000.0 / Math.pow(1.10, 5.0); // 620.921323
+        assertThat(result.dirtyPrice().doubleValue()).isCloseTo(expected, within(1e-4));
+        assertThat(result.cleanPrice().doubleValue()).isCloseTo(expected, within(1e-4));
+    }
+
+    @Test
+    void flatContinuousCompoundingYieldCurveShouldMatchExactExponentialDiscounting() {
+        LocalDate issue = LocalDate.of(2026, 6, 15);
+        BondTermSheet zero2Y = BondTermSheet.builder("ZERO-2Y-CONT")
+                .faceValue(1000)
+                .issueDate(issue)
+                .maturityDate(LocalDate.of(2028, 6, 15))
+                .couponRate(0.0)
+                .frequency(CouponFrequency.ZERO)
+                .dayCount(DayCountConvention.ActualActualIcma.INSTANCE)
+                .build();
+
+        YieldCurve flatCont = new YieldCurve(List.of(new YieldCurve.CurvePoint(1.0, 0.10)), true);
+        PricingResult result = engine.price(zero2Y, MarketDataSnapshot.fromCurve(issue, flatCont, BigDecimal.ZERO));
+        double expected = 1000.0 * Math.exp(-0.20); // 818.730753
+        assertThat(result.dirtyPrice().doubleValue()).isCloseTo(expected, within(1e-4));
+        assertThat(result.solverMethod()).startsWith("CURVE_CONT+");
+    }
+
+    @Test
+    void longFirstAndLastIcmaStubAccruedShouldStayConsistentWithSchedule() {
+        BondTermSheet longStubBond = BondTermSheet.builder("LONG-STUB-ICMA")
+                .faceValue(1000)
+                .issueDate(LocalDate.of(2026, 1, 15))
+                .firstCouponDate(LocalDate.of(2026, 10, 15)) // 9-month long first stub
+                .penultimateCouponDate(LocalDate.of(2027, 10, 15))
+                .maturityDate(LocalDate.of(2028, 7, 15)) // 9-month long back stub
+                .couponRate(0.08)
+                .frequency(CouponFrequency.SEMI_ANNUAL)
+                .dayCount(DayCountConvention.ActualActualIcma.INSTANCE)
+                .build();
+
+        // Settle right at the end of the long first stub's first notional sub-period
+        PricingResult midFirstStub = engine.price(
+                longStubBond, MarketDataSnapshot.fromYield(LocalDate.of(2026, 4, 15), 0.08));
+        assertThat(midFirstStub.accruedInterest().doubleValue()).isGreaterThan(0.0);
+        assertThat(midFirstStub.accruedInterest())
+                .isLessThan(midFirstStub.schedule().getFirst().couponAmount());
+
+        // Settle inside long back stub
+        PricingResult midLastStub = engine.price(
+                longStubBond, MarketDataSnapshot.fromYield(LocalDate.of(2028, 4, 15), 0.08));
+        assertThat(midLastStub.accruedInterest().doubleValue()).isGreaterThan(39.0);
+        assertThat(midLastStub.cleanPrice().add(midLastStub.accruedInterest()).doubleValue())
+                .isCloseTo(midLastStub.dirtyPrice().doubleValue(), within(1e-5));
+    }
+
+    @Test
+    void extremeYieldsLargeFaceValueAndOffCycleAmortSettlementShouldHold() {
+        LocalDate issue = LocalDate.of(2026, 1, 1);
+        BondTermSheet largeBond = BondTermSheet.builder("LARGE-NOTIONAL")
+                .faceValue(BigDecimal.valueOf(1_000_000_000L))
+                .issueDate(issue)
+                .maturityDate(LocalDate.of(2031, 1, 1))
+                .couponRate(0.075)
+                .frequency(CouponFrequency.SEMI_ANNUAL)
+                .dayCount(DayCountConvention.Thirty360Us.INSTANCE)
+                .build();
+
+        PricingResult negYield = engine.price(largeBond, MarketDataSnapshot.fromYield(issue, -0.05));
+        PricingResult highYield = engine.price(largeBond, MarketDataSnapshot.fromYield(issue, 0.65));
+        assertThat(negYield.dirtyPrice()).isGreaterThan(largeBond.faceValue());
+        assertThat(highYield.dirtyPrice()).isLessThan(largeBond.faceValue());
+
+        PricingResult invertedHigh = engine.price(
+                largeBond, MarketDataSnapshot.fromCleanPrice(issue, highYield.cleanPrice()));
+        assertThat(invertedHigh.yieldToMaturity().doubleValue()).isCloseTo(0.65, within(1e-6));
+
+        // Off-cycle amortization settlement check
+        BondTermSheet offCycle = BondTermSheet.builder("OFF-CYCLE-SETTLE")
+                .faceValue(1000)
+                .issueDate(LocalDate.of(2026, 1, 1))
+                .maturityDate(LocalDate.of(2027, 1, 1))
+                .couponRate(0.08)
+                .frequency(CouponFrequency.ANNUAL)
+                .dayCount(DayCountConvention.Actual365Fixed.INSTANCE)
+                .businessDayConvention(com.yubi.pricing.core.convention.BusinessDayConvention.UNADJUSTED)
+                .amortizationSchedule(List.of(
+                        new com.yubi.pricing.core.model.AmortizationStep(LocalDate.of(2026, 7, 1), BigDecimal.valueOf(500))))
+                .build();
+        PricingResult postAmort = engine.price(offCycle, MarketDataSnapshot.fromYield(LocalDate.of(2026, 10, 1), 0.08));
+        // 181 days on 1000 + 92 days on 500
+        double expectedAccrued = 1000.0 * 0.08 * (181.0 / 365.0) + 500.0 * 0.08 * (92.0 / 365.0);
+        assertThat(postAmort.accruedInterest().doubleValue()).isCloseTo(expectedAccrued, within(1e-4));
+    }
+
+    @Test
+    void invalidInputsUnreachableIssuanceAndExcessiveThreadsShouldBeRejectedOrFlagged() throws Exception {
+        LocalDate settle = LocalDate.of(2026, 6, 15);
+        BondTermSheet bond = BondTermSheet.builder("GUARD-BOND")
+                .faceValue(1000)
+                .issueDate(settle)
+                .maturityDate(LocalDate.of(2030, 6, 15))
+                .couponRate(0.08)
+                .frequency(CouponFrequency.SEMI_ANNUAL)
+                .dayCount(DayCountConvention.Thirty360Us.INSTANCE)
+                .build();
+
+        // Conflicting market inputs
+        assertThatThrownBy(() -> new MarketDataSnapshot(
+                settle, YieldCurve.flat(0.08), BigDecimal.ZERO, BigDecimal.valueOf(1000), null))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Duplicate curve tenors
+        assertThatThrownBy(() -> new YieldCurve(List.of(
+                new YieldCurve.CurvePoint(1.0, 0.06),
+                new YieldCurve.CurvePoint(1.0, 0.07)
+        ), false)).isInstanceOf(IllegalArgumentException.class);
+
+        // Unbracketable target price (cannot converge)
+        assertThatThrownBy(() -> engine.price(
+                bond, MarketDataSnapshot.fromCleanPrice(settle, BigDecimal.valueOf(5_000_000))))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Unreachable issuance quantity in LinearDemand
+        PriceElasticityEngine elasEngine = new PriceElasticityEngine(engine);
+        ElasticityAnalysisResult unreachable = elasEngine.analyze(
+                bond,
+                MarketDataSnapshot.fromYield(settle, 0.08),
+                new ElasticityModel.LinearDemand(BigDecimal.valueOf(1200), BigDecimal.valueOf(-0.5)),
+                BigDecimal.valueOf(2000));
+        assertThat(unreachable.clearingAchieved()).isFalse();
+        assertThat(unreachable.clearingStatus()).isEqualTo("UNREACHABLE_ISSUANCE_QUANTITY");
+        assertThat(unreachable.clearingCleanPrice()).isNull();
+
+        // Excessive batch threads capped safely & non-positive rejected
+        ConcurrentBatchPricingEngine batchEngine = new ConcurrentBatchPricingEngine(engine);
+        assertThatThrownBy(() -> batchEngine.priceBatch(List.of(), 0))
+                .isInstanceOf(IllegalArgumentException.class);
+        List<BatchPricingItem> items = java.util.stream.IntStream.range(0, 100)
+                .mapToObj(i -> new BatchPricingItem(bond, MarketDataSnapshot.fromYield(settle, 0.08)))
+                .toList();
+        BatchPricingReport capped = batchEngine.priceBatch(items, 10_000);
+        assertThat(capped.threadsUsed()).isLessThanOrEqualTo(ConcurrentBatchPricingEngine.MAX_WORKER_THREADS);
+
+        // Missing elasticity parameters via REST API should return 400 (not 500 NPE)
+        String incompleteElasticity = """
+                {
+                  "termSheet": {
+                    "instrumentId": "API-ELAST-BAD",
+                    "faceValue": 1000,
+                    "issueDate": "2026-06-15",
+                    "maturityDate": "2031-06-15",
+                    "couponRate": 0.085,
+                    "frequency": "SEMI_ANNUAL",
+                    "dayCount": "30/360_US"
+                  },
+                  "marketData": {
+                    "settlementDate": "2026-06-15",
+                    "flatYield": 0.085
+                  },
+                  "modelType": "CONSTANT_ELASTICITY",
+                  "targetIssuanceQuantity": 1100
+                }
+                """;
+        mockMvc.perform(post("/api/v1/bonds/elasticity")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(incompleteElasticity))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("INVALID_FINANCIAL_INPUT"));
     }
 
     @Test
