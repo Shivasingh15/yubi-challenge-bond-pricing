@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Yubi High-Precision Bond Pricing &amp; Elasticity Workbench</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <div>
+        <p class="eyebrow">Yubi Engineering Challenge &middot; Problem 1</p>
+        <h1>High-Precision Bond Pricing &amp; Demand Elasticity Engine</h1>
+      </div>
+      <button type="button" id="load-samples-btn" class="btn-secondary">Load Archetype Benchmarks</button>
+    </div>
+  </header>
+
+  <main class="workspace-grid">
+    <section class="panel" aria-labelledby="pricer-form-heading">
+      <h2 id="pricer-form-heading">Term Sheet &amp; Market Data</h2>
+      <form id="pricing-form" aria-labelledby="pricer-form-heading" novalidate>
+        <div class="form-grid">
+          <div class="field">
+            <label for="instrumentId">Instrument ID</label>
+            <input id="instrumentId" name="instrumentId" type="text" value="YUBI-CORP-AAA-2031" required autocorrect="off" autocapitalize="none" spellcheck="false">
+          </div>
+
+          <div class="field">
+            <label for="faceValue">Face Value</label>
+            <input id="faceValue" name="faceValue" type="number" step="0.01" min="1" value="1000" required>
+          </div>
+
+          <div class="field">
+            <label for="issueDate">Issue Date</label>
+            <input id="issueDate" name="issueDate" type="date" value="2026-06-15" required>
+          </div>
+
+          <div class="field">
+            <label for="maturityDate">Maturity Date</label>
+            <input id="maturityDate" name="maturityDate" type="date" value="2031-06-15" required>
+          </div>
+
+          <div class="field">
+            <label for="settlementDate">Settlement Date</label>
+            <input id="settlementDate" name="settlementDate" type="date" value="2026-09-15" required>
+          </div>
+
+          <div class="field">
+            <label for="couponRate">Annual Coupon (%)</label>
+            <input id="couponRate" name="couponRate" type="number" step="0.01" min="0" value="8.50" required>
+          </div>
+
+          <div class="field">
+            <label for="frequency">Coupon Frequency</label>
+            <select id="frequency" name="frequency">
+              <option value="SEMI_ANNUAL" selected>Semi-Annual</option>
+              <option value="ANNUAL">Annual</option>
+              <option value="QUARTERLY">Quarterly</option>
+              <option value="MONTHLY">Monthly</option>
+              <option value="ZERO">Zero Coupon</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="dayCount">Day-Count Convention</label>
+            <select id="dayCount" name="dayCount">
+              <option value="30/360_US" selected>30/360 (US)</option>
+              <option value="30E/360">30E/360 (Eurobond)</option>
+              <option value="ACT/ACT_ICMA">ACT/ACT (ICMA)</option>
+              <option value="ACT/ACT_ISDA">ACT/ACT (ISDA)</option>
+              <option value="ACT/365F">ACT/365F</option>
+              <option value="ACT/360">ACT/360</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="flatYield">Yield to Maturity (%)</label>
+            <input id="flatYield" name="flatYield" type="number" step="0.01" value="8.75" required>
+          </div>
+
+          <div class="field">
+            <label for="elasticityCoeff">Demand Elasticity (E<sub>d</sub>)</label>
+            <input id="elasticityCoeff" name="elasticityCoeff" type="number" step="0.05" max="-0.05" value="-2.40" required aria-describedby="ed-hint">
+            <span id="ed-hint" class="hint">Negative for downward-sloping debt demand</span>
+          </div>
+        </div>
+
+        <div id="form-status" class="status-banner" role="status" aria-live="polite"></div>
+
+        <div class="actions-row">
+          <button type="submit" id="price-submit-btn" class="btn-primary">Price Bond &amp; Analyze Elasticity</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel" aria-labelledby="metrics-heading">
+      <h2 id="metrics-heading">Valuation &amp; Risk Invariants</h2>
+      <div class="kpi-grid" id="kpi-grid">
+        <article class="kpi-card"><span class="kpi-label">Dirty Price</span><strong id="kpi-dirty">--</strong></article>
+        <article class="kpi-card"><span class="kpi-label">Clean Price</span><strong id="kpi-clean">--</strong></article>
+        <article class="kpi-card"><span class="kpi-label">Accrued Interest</span><strong id="kpi-accrued">--</strong></article>
+        <article class="kpi-card"><span class="kpi-label">Implied YTM</span><strong id="kpi-ytm">--</strong></article>
+        <article class="kpi-card"><span class="kpi-label">Modified Duration</span><strong id="kpi-moddur">--</strong></article>
+        <article class="kpi-card"><span class="kpi-label">Convexity</span><strong id="kpi-conv">--</strong></article>
+        <article class="kpi-card"><span class="kpi-label">DV01</span><strong id="kpi-dv01">--</strong></article>
+        <article class="kpi-card"><span class="kpi-label">Clearing Yield (110% Issue)</span><strong id="kpi-clearing">--</strong></article>
+      </div>
+
+      <h3 id="elasticity-caption">Demand Elasticity Shock Ladder</h3>
+      <div tabindex="0" role="region" aria-labelledby="elasticity-caption" class="table-wrapper">
+        <table id="elasticity-table">
+          <thead>
+            <tr>
+              <th>Yield Shock</th>
+              <th>YTM (%)</th>
+              <th>Clean Price</th>
+              <th>Demand Qty</th>
+              <th>Gross Proceeds</th>
+              <th>Point E<sub>d</sub></th>
+            </tr>
+          </thead>
+          <tbody id="elasticity-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel full-span" aria-labelledby="schedule-caption">
+      <h2 id="schedule-caption">Deterministic Cash-Flow Schedule</h2>
+      <div tabindex="0" role="region" aria-labelledby="schedule-caption" class="table-wrapper">
+        <table id="schedule-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Accrual Start</th>
+              <th>Accrual End</th>
+              <th>Payment Date</th>
+              <th>Year Fraction</th>
+              <th>Coupon Rate</th>
+              <th>Coupon</th>
+              <th>Principal</th>
+              <th>Total Cash Flow</th>
+            </tr>
+          </thead>
+          <tbody id="schedule-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
