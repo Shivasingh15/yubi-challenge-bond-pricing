@@ -204,6 +204,26 @@ class BondPricingAndElasticityTest {
     }
 
     @Test
+    void zeroCouponRateWithAnnualFrequencyShouldPriceAccuratelyMidPeriod() {
+        BondTermSheet zeroAnnual = BondTermSheet.builder("ZERO-RATE-ANNUAL")
+                .faceValue(1000)
+                .issueDate(LocalDate.of(2026, 1, 1))
+                .maturityDate(LocalDate.of(2031, 1, 1))
+                .couponRate(0.0)
+                .frequency(CouponFrequency.ANNUAL)
+                .dayCount(DayCountConvention.ActualActualIcma.INSTANCE)
+                .build();
+
+        LocalDate settlement = LocalDate.of(2026, 7, 1);
+        PricingResult result = engine.price(zeroAnnual, MarketDataSnapshot.fromYield(settlement, 0.10));
+        // Remaining in 2026: 184 / 365 years + 4 full annual periods = 4.50410959 years
+        double expected = 1000.0 / Math.pow(1.10, 4.0 + 184.0 / 365.0); // 650.9675
+        assertThat(result.accruedInterest().doubleValue()).isCloseTo(0.0, within(1e-6));
+        assertThat(result.dirtyPrice().doubleValue()).isCloseTo(expected, within(1e-3));
+        assertThat(result.cleanPrice().doubleValue()).isCloseTo(expected, within(1e-3));
+    }
+
+    @Test
     void flatContinuousCompoundingYieldCurveShouldMatchExactExponentialDiscounting() {
         LocalDate issue = LocalDate.of(2026, 6, 15);
         BondTermSheet zero2Y = BondTermSheet.builder("ZERO-2Y-CONT")

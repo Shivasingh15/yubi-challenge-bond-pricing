@@ -87,7 +87,8 @@ public final class CashFlowScheduleGenerator {
                         principalAtDate,
                         principalAtDate,
                         remainingNotional.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN),
-                        false
+                        false,
+                        true
                 ));
                 subStart = amortDate;
             }
@@ -137,7 +138,8 @@ public final class CashFlowScheduleGenerator {
                     principalPayment,
                     totalAmount,
                     remainingNotional.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN),
-                    isStub
+                    isStub,
+                    false
             ));
         }
 
@@ -216,7 +218,8 @@ public final class CashFlowScheduleGenerator {
                     principalAtDate,
                     principalAtDate,
                     remainingNotional.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN),
-                    false
+                    false,
+                    true
             ));
             cursor = amortDate;
         }
@@ -239,6 +242,7 @@ public final class CashFlowScheduleGenerator {
                 finalPrincipal,
                 finalPrincipal,
                 BigDecimal.ZERO.setScale(SCHEDULE_SCALE, RoundingMode.HALF_EVEN),
+                false,
                 false
         ));
         return Collections.unmodifiableList(schedule);

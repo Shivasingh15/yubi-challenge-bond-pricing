@@ -151,7 +151,7 @@ public final class BondPricingEngine {
         }
 
         CashFlow enclosingCoupon = activeFlows.stream()
-                .filter(cf -> cf.couponRate().compareTo(BigDecimal.ZERO) > 0 || cf.couponAmount().compareTo(BigDecimal.ZERO) > 0)
+                .filter(cf -> !cf.offCyclePrincipalOnly())
                 .findFirst()
                 .orElse(null);
         if (enclosingCoupon == null) {
@@ -160,14 +160,7 @@ public final class BondPricingEngine {
 
         // Locate all sub-flows in fullSchedule belonging to this coupon cycle
         int couponIdx = enclosingCoupon.periodIndex();
-        int cycleStartPos = 0;
-        for (int i = couponIdx - 2; i >= 0; i--) {
-            CashFlow prior = fullSchedule.get(i);
-            if (prior.couponRate().compareTo(BigDecimal.ZERO) > 0 || prior.couponAmount().compareTo(BigDecimal.ZERO) > 0) {
-                cycleStartPos = i + 1;
-                break;
-            }
-        }
+        int cycleStartPos = findCycleStart(fullSchedule, couponIdx - 1);
         LocalDate cycleStart = fullSchedule.get(cycleStartPos).unadjustedStart();
         LocalDate cycleEnd = enclosingCoupon.unadjustedEnd();
 
@@ -279,22 +272,8 @@ public final class BondPricingEngine {
 
         // Find enclosing coupon period bounds for consistent ICMA / 30-360 partial discounting
         int idx = firstActive.periodIndex() - 1;
-        int cycleStartPos = idx;
-        while (cycleStartPos > 0) {
-            CashFlow prev = fullSchedule.get(cycleStartPos - 1);
-            if (prev.couponRate().compareTo(BigDecimal.ZERO) > 0 || prev.couponAmount().compareTo(BigDecimal.ZERO) > 0) {
-                break;
-            }
-            cycleStartPos--;
-        }
-        int cycleEndPos = idx;
-        while (cycleEndPos < fullSchedule.size() - 1) {
-            CashFlow cur = fullSchedule.get(cycleEndPos);
-            if (cur.couponRate().compareTo(BigDecimal.ZERO) > 0 || cur.couponAmount().compareTo(BigDecimal.ZERO) > 0) {
-                break;
-            }
-            cycleEndPos++;
-        }
+        int cycleStartPos = findCycleStart(fullSchedule, idx);
+        int cycleEndPos = findCycleEnd(fullSchedule, idx);
 
         LocalDate cycleStart = fullSchedule.get(cycleStartPos).unadjustedStart();
         CashFlow cycleEndCf = fullSchedule.get(cycleEndPos);
@@ -492,6 +471,22 @@ public final class BondPricingEngine {
                     "Brent solver did not converge within " + MAX_BRENT_ITERATIONS + " iterations; residual=" + fb);
         }
         return new SolveOutcome(b, "NEWTON_THEN_BRENT", MAX_BRENT_ITERATIONS);
+    }
+
+    private static int findCycleStart(List<CashFlow> fullSchedule, int idx) {
+        int pos = idx;
+        while (pos > 0 && fullSchedule.get(pos - 1).offCyclePrincipalOnly()) {
+            pos--;
+        }
+        return pos;
+    }
+
+    private static int findCycleEnd(List<CashFlow> fullSchedule, int idx) {
+        int pos = idx;
+        while (pos < fullSchedule.size() - 1 && fullSchedule.get(pos).offCyclePrincipalOnly()) {
+            pos++;
+        }
+        return pos;
     }
 
     private record AccruedState(BigDecimal accruedInterest, int excludedCouponPeriodIndex) {

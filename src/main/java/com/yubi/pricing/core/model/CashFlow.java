@@ -19,6 +19,7 @@ public record CashFlow(
         BigDecimal principalAmount,
         BigDecimal totalAmount,
         BigDecimal remainingNotionalAfter,
-        boolean stubPeriod
+        boolean stubPeriod,
+        boolean offCyclePrincipalOnly
 ) {
 }
